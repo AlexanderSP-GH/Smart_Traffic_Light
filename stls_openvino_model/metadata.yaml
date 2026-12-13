@@ -1,6 +1,6 @@
-description: Ultralytics YOLO26n model trained on C:\Users\beatr\Downloads\AI\datasets\smart-traffic-light-e5f00498\data.yaml
+description: Ultralytics YOLO26s model trained on C:\Users\beatr\Downloads\AI\datasets\smart-traffic-light-19a074fd\data.yaml
 author: Ultralytics
-date: '2026-12-10T00:43:30.481785+07:00'
+date: '2026-12-13T20:36:58.585490+07:00'
 version: 8.4.155
 license: AGPL-3.0 License (https://ultralytics.com/license)
 docs: https://docs.ultralytics.com
@@ -20,7 +20,7 @@ args:
   data: null
   batch: 1
   fraction: 1.0
-  quantize: 16
+  quantize: null
   nms: null
   dynamic: false
 channels: 3

@@ -76,7 +76,6 @@ MODEL_FILES = {
         "pt": os.path.join(BASE_DIR, "stls.pt"),
         "openvino": [
             os.path.join(BASE_DIR, "stls_openvino_model"),
-            os.path.join(BASE_DIR, "stl_openvino_model"),
         ],
     },
     "stln": {
@@ -121,6 +120,27 @@ def is_image_file(path):
         and os.path.isfile(path)
         and os.path.splitext(path)[1].lower() in IMAGE_EXTS
     )
+
+
+def ensure_openvino_export(pt_path, ov_dir, imgsz=640):
+    if os.path.isdir(ov_dir) and any(f.endswith(".xml") for f in os.listdir(ov_dir)):
+        return ov_dir
+    if not os.path.isfile(pt_path):
+        return None
+    try:
+        importlib.import_module("openvino")
+    except ImportError:
+        return None
+
+    exporter = YOLO(pt_path)
+    exported = exporter.export(format="openvino", imgsz=imgsz)
+    exported_path = str(exported)
+    if os.path.isdir(exported_path) and os.path.abspath(exported_path) != os.path.abspath(ov_dir):
+        if os.path.exists(ov_dir):
+            import shutil
+            shutil.rmtree(ov_dir, ignore_errors=True)
+        os.replace(exported_path, ov_dir)
+    return ov_dir if os.path.isdir(ov_dir) else None
 
 
 class StreamReader(threading.Thread):
@@ -700,7 +720,7 @@ class SmartTrafficApp:
         self.info_vars = []
         self.last_infer = [0.0] * self.camera_count
 
-        self.header_var = tk.StringVar(value="Beban Total: 0.0 PCE")
+        self.header_var = tk.StringVar(value="Total Beban: 0.0 PCE  |  Memuat Model...")
 
         sources = list(DEFAULT_SOURCES.values())
         self.cameras = [CameraUnit(i, sources[i]) for i in range(self.camera_count)]
@@ -935,8 +955,16 @@ class SmartTrafficApp:
                 if not spec:
                     raise ValueError(f"Model tidak dikenal: {model_key}")
 
-                ov_dir = next((d for d in spec["openvino"] if os.path.isdir(d)), None)
                 pt_path = spec["pt"]
+                target_ov = spec["openvino"][0]
+                ov_dir = next((d for d in spec["openvino"] if os.path.isdir(d)), None)
+
+                if not self.use_cuda:
+                    if ov_dir is None:
+                        self.root.after(0, lambda k=model_key: self.header_var.set(
+                            f"Mengekspor {k} ke OpenVINO..."
+                        ))
+                        ov_dir = ensure_openvino_export(pt_path, target_ov, imgsz=self.infer_size)
 
                 if not self.use_cuda and ov_dir is not None:
                     model = YOLO(ov_dir, task="detect")
@@ -1120,6 +1148,10 @@ class SmartTrafficApp:
         now = time.time()
         states = [cam.snapshot(now) for cam in self.cameras]
         self.controller.tick(states, now)
+
+        if not self.model_ready:
+            self.root.after(80, self.refresh)
+            return
 
         total_pce = sum(s["pce"] for s in states if s["online"])
         green_s = int(round(self.controller.green_duration)) if self.controller.phase == "GREEN" else 0
