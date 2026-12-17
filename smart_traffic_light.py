@@ -529,6 +529,15 @@ class CameraUnit:
 
 
 class JunctionController:
+    """
+    Pengatur lampu dengan antrean round-robin dinamis.
+
+    Fase yang tidak memiliki kendaraan dilewati. Fase tersebut otomatis
+    masuk kembali ke antrean ketika kendaraan terdeteksi.
+    """
+
+    DEMAND_THRESHOLD = 0.2
+
     def __init__(self, cameras, phase_mode="2 jalur"):
         self.n = len(cameras)
         self.phase_mode = phase_mode
@@ -538,19 +547,25 @@ class JunctionController:
         self.phase_started = time.time()
         self.green_started = 0.0
         self.green_duration = MIN_GREEN
-        self.last_served = [time.time() - 100.0 for _ in cameras]
-        self.empty_since = None
+
+        # Indeks fase terakhir yang dilayani. Pemilihan berikutnya dimulai
+        # dari fase setelah indeks ini, sehingga giliran berputar dengan adil.
         self.last_pair_idx = -1
+        self.empty_since = None
 
     def _build_phases(self):
         if self.phase_mode == "1 jalur":
             return tuple((i,) for i in range(self.n))
-        p1, p2 = tuple(range(0, self.n, 2)), tuple(range(1, self.n, 2))
+
+        # Mode 2 jalur: jalur bernomor ganjil/genap berjalan berpasangan.
+        p1 = tuple(range(0, self.n, 2))
+        p2 = tuple(range(1, self.n, 2))
         return tuple(p for p in (p1, p2) if p)
 
     def set_phase_mode(self, mode):
         if mode == self.phase_mode:
             return
+
         self.phase_mode = mode
         self.phases = self._build_phases()
         self.phase = "ALL_RED"
@@ -560,75 +575,113 @@ class JunctionController:
         self.last_pair_idx = -1
 
     def _demand(self, pair, states):
-        return sum(states[i]["pce"] for i in pair if states[i]["online"])
+        return sum(
+            max(0.0, states[i]["pce"])
+            for i in pair
+            if i < len(states) and states[i]["online"]
+        )
+
+    def _phase_has_queue(self, pair, states):
+        # Kamera harus online dan benar-benar memiliki kendaraan.
+        return self._demand(pair, states) >= self.DEMAND_THRESHOLD
 
     def _next_phase(self, states, now):
-        best = None
-        for idx, pair in enumerate(self.phases):
-            if not any(states[i]["online"] for i in pair):
-                continue
-            demand = self._demand(pair, states)
-            oldest_wait = max(now - self.last_served[i] for i in pair)
-            if demand < 0.2 and oldest_wait < STARVATION_TIME:
-                continue
-
-            wait_bonus = min(STARVATION_TIME, oldest_wait) * 0.08
-            repeat_penalty = 0.25 if idx == self.last_pair_idx else 0.0
-            score = demand + wait_bonus - repeat_penalty
-            cand = (score, oldest_wait, idx, pair)
-            if best is None or cand > best:
-                best = cand
-
-        if best is None:
+        if not self.phases:
             return None, ()
-        self.last_pair_idx = best[2]
-        return best[2], best[3]
+
+        # Periksa fase secara melingkar mulai dari fase setelah giliran
+        # terakhir. Fase kosong dilewati tanpa menghapusnya dari urutan.
+        phase_count = len(self.phases)
+        for step in range(1, phase_count + 1):
+            idx = (self.last_pair_idx + step) % phase_count
+            pair = self.phases[idx]
+
+            if self._phase_has_queue(pair, states):
+                self.last_pair_idx = idx
+                return idx, pair
+
+        # Tidak ada antrean pada semua jalur.
+        return None, ()
 
     def calculate_green(self, pair, states):
         demand = self._demand(pair, states)
-        if demand < 0.2:
+        if demand < self.DEMAND_THRESHOLD:
             return MIN_GREEN
+
         other_demands = [
-            self._demand(p, states)
-            for p in self.phases
-            if p != pair and any(states[i]["online"] for i in p)
+            self._demand(other_pair, states)
+            for other_pair in self.phases
+            if other_pair != pair and self._phase_has_queue(other_pair, states)
         ]
         other_demand = max(other_demands) if other_demands else 0.0
+
         ratio = demand / max(0.5, demand + other_demand)
         proportional = MIN_GREEN + (MAX_GREEN - MIN_GREEN) * ratio
         load_based = MIN_GREEN + demand * SECONDS_PER_PCE
-        return float(np.clip(min(proportional, load_based), MIN_GREEN, MAX_GREEN))
+
+        return float(np.clip(
+            min(proportional, load_based),
+            MIN_GREEN,
+            MAX_GREEN
+        ))
 
     def remaining(self, now):
         elapsed = max(0.0, now - self.phase_started)
-        dur = self.green_duration if self.phase == "GREEN" else (
-            YELLOW_TIME if self.phase == "YELLOW" else ALL_RED_TIME
-        )
-        return max(0, int(math.ceil(dur - elapsed)))
+
+        if self.phase == "GREEN":
+            duration = self.green_duration
+        elif self.phase == "YELLOW":
+            duration = YELLOW_TIME
+        else:
+            duration = ALL_RED_TIME
+
+        return max(0, int(math.ceil(duration - elapsed)))
 
     def tick(self, states, now):
         elapsed = now - self.phase_started
 
         if self.phase == "GREEN":
-            has_online = any(states[i]["online"] for i in self.active_pair)
-            demand = self._demand(self.active_pair, states)
-            green_elapsed = now - self.green_started
+            current_demand = self._demand(self.active_pair, states)
+
+            # Cek apakah ada fase lain yang benar-benar memiliki antrean.
             other_has_demand = any(
-                self._demand(p, states) >= 0.4
-                for p in self.phases
-                if p != self.active_pair and any(states[i]["online"] for i in p)
+                self._phase_has_queue(pair, states)
+                for pair in self.phases
+                if pair != self.active_pair
             )
 
-            if demand < 0.2 or not has_online:
+            if current_demand < self.DEMAND_THRESHOLD:
                 if self.empty_since is None:
                     self.empty_since = now
             else:
                 self.empty_since = None
 
-            is_empty = self.empty_since is not None and (now - self.empty_since) >= EMPTY_CUTOFF_DELAY
-            if green_elapsed >= self.green_duration or (green_elapsed >= MIN_GREEN and is_empty and other_has_demand):
+            empty_long_enough = (
+                self.empty_since is not None
+                and now - self.empty_since >= EMPTY_CUTOFF_DELAY
+            )
+
+            green_elapsed = now - self.green_started
+
+            # Jika jalur aktif kosong dan jalur lain memiliki kendaraan,
+            # pindah setelah waktu hijau minimum. Jika tidak ada antrean
+            # lain, tetap akhiri fase kosong setelah jeda singkat.
+            should_skip_empty = (
+                empty_long_enough
+                and (
+                    other_has_demand
+                    or green_elapsed >= MIN_GREEN
+                )
+            )
+
+            if (
+                green_elapsed >= self.green_duration
+                or should_skip_empty
+            ):
                 self.phase = "YELLOW"
                 self.phase_started = now
+                self.empty_since = None
+
             return
 
         if self.phase == "YELLOW" and elapsed >= YELLOW_TIME:
@@ -638,7 +691,10 @@ class JunctionController:
 
         if self.phase == "ALL_RED" and elapsed >= ALL_RED_TIME:
             idx, pair = self._next_phase(states, now)
+
             if idx is None:
+                # Semua jalur kosong: tetap merah dan periksa kembali
+                # pada tick berikutnya. Kendaraan baru akan masuk antrean.
                 self.active_pair = ()
                 self.phase_started = now
                 return
@@ -648,8 +704,6 @@ class JunctionController:
             self.phase_started = now
             self.green_started = now
             self.empty_since = None
-            for i in pair:
-                self.last_served[i] = now
             self.green_duration = self.calculate_green(pair, states)
 
 
