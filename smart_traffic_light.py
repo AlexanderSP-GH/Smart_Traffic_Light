@@ -548,8 +548,6 @@ class JunctionController:
         self.green_started = 0.0
         self.green_duration = MIN_GREEN
 
-        # Indeks fase terakhir yang dilayani. Pemilihan berikutnya dimulai
-        # dari fase setelah indeks ini, sehingga giliran berputar dengan adil.
         self.last_pair_idx = -1
         self.empty_since = None
 
@@ -557,7 +555,6 @@ class JunctionController:
         if self.phase_mode == "1 jalur":
             return tuple((i,) for i in range(self.n))
 
-        # Mode 2 jalur: jalur bernomor ganjil/genap berjalan berpasangan.
         p1 = tuple(range(0, self.n, 2))
         p2 = tuple(range(1, self.n, 2))
         return tuple(p for p in (p1, p2) if p)
@@ -582,15 +579,12 @@ class JunctionController:
         )
 
     def _phase_has_queue(self, pair, states):
-        # Kamera harus online dan benar-benar memiliki kendaraan.
         return self._demand(pair, states) >= self.DEMAND_THRESHOLD
 
     def _next_phase(self, states, now):
         if not self.phases:
             return None, ()
 
-        # Periksa fase secara melingkar mulai dari fase setelah giliran
-        # terakhir. Fase kosong dilewati tanpa menghapusnya dari urutan.
         phase_count = len(self.phases)
         for step in range(1, phase_count + 1):
             idx = (self.last_pair_idx + step) % phase_count
@@ -600,7 +594,6 @@ class JunctionController:
                 self.last_pair_idx = idx
                 return idx, pair
 
-        # Tidak ada antrean pada semua jalur.
         return None, ()
 
     def calculate_green(self, pair, states):
@@ -643,7 +636,6 @@ class JunctionController:
         if self.phase == "GREEN":
             current_demand = self._demand(self.active_pair, states)
 
-            # Cek apakah ada fase lain yang benar-benar memiliki antrean.
             other_has_demand = any(
                 self._phase_has_queue(pair, states)
                 for pair in self.phases
@@ -663,9 +655,6 @@ class JunctionController:
 
             green_elapsed = now - self.green_started
 
-            # Jika jalur aktif kosong dan jalur lain memiliki kendaraan,
-            # pindah setelah waktu hijau minimum. Jika tidak ada antrean
-            # lain, tetap akhiri fase kosong setelah jeda singkat.
             should_skip_empty = (
                 empty_long_enough
                 and (
@@ -693,8 +682,6 @@ class JunctionController:
             idx, pair = self._next_phase(states, now)
 
             if idx is None:
-                # Semua jalur kosong: tetap merah dan periksa kembali
-                # pada tick berikutnya. Kendaraan baru akan masuk antrean.
                 self.active_pair = ()
                 self.phase_started = now
                 return
